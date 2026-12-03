@@ -51,3 +51,12 @@ TEST(LocoClient, InitializeWithoutConnectionThrows)
     DriverUnitreeLocoClient driver(signaler.ptr, ROBOT::G1);
     EXPECT_THROW(driver.initialize(), std::runtime_error);
 }
+
+TEST(LocoClient, UseWithoutConnectionThrows)
+{
+    Signaler signaler;
+    DriverUnitreeLocoClient driver(signaler.ptr, ROBOT::G1);
+    EXPECT_THROW(driver.get_fsm_id(), std::runtime_error);
+    EXPECT_THROW(driver.set_fsm_id(0), std::runtime_error);
+    EXPECT_THROW(driver.set_speed_mode(1), std::runtime_error);
+}

@@ -163,6 +163,21 @@ TEST(LowState, NumberOfJointsPerLimb)
     }
 }
 
+TEST(LowState, LimbsTheRobotDoesNotHaveThrow)
+{
+    Signaler signaler;
+    DriverUnitreeLowState g1(signaler.ptr, ROBOT::G1);
+    DriverUnitreeLowState h1(signaler.ptr, ROBOT::H1);
+    for (const auto& limb : {LIMB::HEAD, LIMB::FRONT_RIGHT_LEG, LIMB::FRONT_LEFT_LEG, LIMB::REAR_RIGHT_LEG,
+                              LIMB::REAR_LEFT_LEG, LIMB::FRONT_RIGHT_WHEEL, LIMB::FRONT_LEFT_WHEEL,
+                              LIMB::REAR_RIGHT_WHEEL, LIMB::REAR_LEFT_WHEEL}) {
+        for (const auto* robot_driver : {&g1, &h1}) {
+            EXPECT_THROW(robot_driver->num_joints(limb), std::invalid_argument) << "limb " << static_cast<int>(limb);
+        EXPECT_THROW(robot_driver->get_joint_positions(limb), std::invalid_argument) << "limb " << static_cast<int>(limb);
+        }
+    }
+}
+
 TEST(LowState, BeforeTheFirstMessage)
 {
     Signaler signaler;
