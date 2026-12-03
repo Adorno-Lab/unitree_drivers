@@ -167,9 +167,7 @@ inline RobotModel make_h1_model()
     // the physical H1 (see the @warning on the H1 message set in DriverUnitreeLowState.h).
     model.message_set = MESSAGE_SET::GO;
     // The Adorno-Lab team's own internal testing recalled using
-    // unitree_go::msg::dds_::LowState_ on "rt/lf/lowstate" rather than "rt/lowstate" --
-    // plausibly a legacy topic name tied to that generation's low-level state bridge --
-    // and that is what sas_robot_driver_unitree_h1 has run against the physical H1.
+    // unitree_go::msg::dds_::LowState_ on "rt/lf/lowstate" rather than "rt/lowstate"
     // unitree_sdk2's own H1 arm example reads hg::LowState_ from rt/lowstate; verify
     // against your actual H1 hardware/firmware before relying on it (see the @warning
     // on the H1 message set in DriverUnitreeLowState.h).
