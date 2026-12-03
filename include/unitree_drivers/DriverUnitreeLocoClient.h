@@ -29,6 +29,8 @@
 
 #include <marinholab/sas/core/sas_shutdown_signaler.hpp>
 
+#include <unitree_drivers/UnitreeRobot.h>
+
 /**
  * @brief Wraps the Unitree SDK's high-level LocoClient (unitree::robot::g1::LocoClient
  *        or unitree::robot::h1::LocoClient) behind a single, robot-agnostic interface.
@@ -58,6 +60,11 @@
  *       process-wide singleton potentially shared with other sub-controllers (e.g. an
  *       arm-sdk controller) aggregated by the same owning driver.
  *
+ * @note The SDK client is created by connect(). Every getter and setter (get_fsm_id(),
+ *       set_fsm_id(), set_speed_mode(), ...) throws std::runtime_error if called before
+ *       connect(). set_target_high_level_velocities() only stores the target, so it can
+ *       be called at any time.
+ *
  * @note Signal-driven shutdown: the caller passes a shared sas::ShutdownSignaler
  *       (typically the same one a SIGINT handler calls shutdown() on) at construction
  *       time. The background control loop callback polls
@@ -72,9 +79,10 @@ class DriverUnitreeLocoClient
 public:
     /**
      * @brief Identifies which concrete Unitree SDK LocoClient this instance wraps.
-     * @note Other robots can be added in future versions.
+     * @note The same type as unitree_drivers::ROBOT (see UnitreeRobot.h), shared by
+     *       every driver.
      */
-    enum class ROBOT{G1,H1}; // Other robots can be added in future versions
+    using ROBOT = unitree_drivers::ROBOT;
 private:
     class Impl;
     std::shared_ptr<Impl> impl_;

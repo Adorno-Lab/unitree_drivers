@@ -29,6 +29,8 @@
 #include <unitree/idl/go2/LowState_.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 
+#include "UnitreeRobotModel.h"
+
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -36,95 +38,8 @@
 #include <type_traits>
 #include <variant>
 
-// G1 (unitree_hg message set) publishes rt/lowstate under this name, same topic
-// DriverUnitreeArmSDK (ROBOT::G1) also subscribes to.
-static const std::string kTopicLowStateG1 = "rt/lowstate";
-
-// H1 (unitree_go message set, per this class's current ROBOT::H1 mapping): the
-// Adorno-Lab team's own internal testing recalled using unitree_go::msg::dds_::LowState_
-// on "rt/lf/lowstate" rather than "rt/lowstate" -- plausibly a legacy topic name tied
-// to that generation's low-level state bridge -- though that testing was not done
-// against real H1 hardware, so treat this as the best available lead rather than a
-// confirmed topic name. Verify against your actual H1 hardware/firmware before
-// relying on it; if it turns out wrong, or if the message-set ambiguity in the
-// class-level @warning resolves the other way (i.e. H1 actually publishes
-// unitree_hg::msg::dds_::LowState_), it would likely need to change to
-// kTopicLowStateG1 instead.
-static const std::string kTopicLowStateH1 = "rt/lf/lowstate";
-
-// G1 battery (unitree_hg::msg::dds_::BmsState_): the G1 LowState_ has no battery field, so the battery comes in its
-// own message, on this topic at about 20 Hz. The topic is not in unitree_sdk2; it was checked on a G1 (27 Oct 2026).
-static const std::string kTopicBmsStateG1 = "rt/lf/bmsstate";
-
 namespace
 {
-
-/**
- * @brief Looks up the motor_state() indices for one limb (or the waist) of one
- *        robot type.
- *
- * @details Builds and returns a fresh std::vector<int> per call rather than
- *          returning a reference to a precomputed file-scope table, specifically to
- *          avoid non-local (namespace-scope) objects with non-trivial
- *          constructors/destructors -- flagged by static analysis (e.g. clazy's
- *          non-pod-global-static) because their initialization order relative to
- *          other translation units' globals isn't guaranteed, and they add
- *          dynamic-allocation cost to program startup/teardown regardless of
- *          whether they're ever used. This function is only ever called from the
- *          getters below (not a per-tick hot path), so the small per-call
- *          allocation (at most 7 ints) is negligible next to the mutex lock and
- *          std::visit already happening in the same call.
- *
- * @param robot Which robot's layout to use.
- * @param limb Which limb (or WAIST) to return indices for.
- * @return The motor_state() indices belonging to @p limb under @p robot 's layout,
- *         in physical joint order (see the class-level note on limb layouts in the
- *         header for the exact indices, joint names, and their provenance).
- * @throws std::invalid_argument if @p limb doesn't match any known enumerator. This
- *         branch is currently unreachable given LIMB's five enumerators are all
- *         handled below, but it guards against a future LIMB enumerator being added
- *         without a corresponding case here.
- */
-std::vector<int> limb_indices(const DriverUnitreeLowState::ROBOT& robot,
-                              const DriverUnitreeLowState::LIMB& limb)
-{
-    using ROBOT = DriverUnitreeLowState::ROBOT;
-    using LIMB = DriverUnitreeLowState::LIMB;
-
-    if (robot == ROBOT::G1) {
-        // G1 (unitree_hg, 35-slot motor_state array). Verified against
-        // unitreerobotics/unitree_sdk2's example/g1/low_level/g1_ankle_swing_example.cpp
-        // G1JointIndex enum, and cross-checked against this same index set already
-        // baked into DriverUnitreeArmSDK's own G1 joint layout (make_layout()).
-        switch (limb) {
-        case LIMB::LEFT_ARM:  return {15, 16, 17, 18, 19, 20, 21}; // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow, WristRoll, WristPitch, WristYaw
-        case LIMB::RIGHT_ARM: return {22, 23, 24, 25, 26, 27, 28}; // same 7 joints, right side
-        case LIMB::LEFT_LEG:  return {0, 1, 2, 3, 4, 5};           // HipPitch, HipRoll, HipYaw, Knee, AnklePitch, AnkleRoll
-        case LIMB::RIGHT_LEG: return {6, 7, 8, 9, 10, 11};         // same 6 joints, right side
-        case LIMB::WAIST:     return {12, 13, 14};                 // WaistYaw, WaistRoll, WaistPitch
-        }
-    } else { // ROBOT::H1
-        // H1 (legacy generation, unitree_go/go2, 20-slot motor_state array --
-        // matching this class's current ROBOT::H1 -> unitree_go::msg::dds_::LowState_
-        // mapping; see the class-level @warning on the H1 message-set ambiguity).
-        // Verified against unitreerobotics/unitree_sdk2's
-        // example/h1/low_level/motors.hpp JointIndex enum (the header used by
-        // example/h1/low_level/humanoid.hpp, which subscribes to the same message
-        // type). Note the different joint counts vs G1: a single combined Ankle
-        // joint per leg (5 joints, not 6), a single-joint waist (1 joint, not
-        // 3 -- no waist roll/pitch at all in this generation), and no wrist joints
-        // at all (4 joints per arm, not 7). Index 9 (kNotUsedJoint in motors.hpp) is
-        // deliberately absent from every case below -- it belongs to no limb.
-        switch (limb) {
-        case LIMB::LEFT_ARM:  return {16, 17, 18, 19}; // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow
-        case LIMB::RIGHT_ARM: return {12, 13, 14, 15}; // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow
-        case LIMB::LEFT_LEG:  return {7, 3, 4, 5, 10}; // HipYaw, HipRoll, HipPitch, Knee, Ankle
-        case LIMB::RIGHT_LEG: return {8, 0, 1, 2, 11}; // HipYaw, HipRoll, HipPitch, Knee, Ankle
-        case LIMB::WAIST:     return {6};              // WaistYaw
-        }
-    }
-    throw std::invalid_argument("DriverUnitreeLowState: unknown LIMB");
-}
 
 /**
  * @brief Extracts a single representative temperature (degrees Celsius) from one
@@ -158,9 +73,10 @@ double extract_temperature(const MotorStateT& motor)
  * @brief Private implementation (pImpl) for DriverUnitreeLowState.
  *
  * @details Owns the active ChannelSubscriber (one of two possible concrete message
- *          types, selected at connect() time by ROBOT) and the most recently received
- *          rt/lowstate message, cached by value exactly as received -- mirroring
- *          DriverUnitreeArmSDK's own latest_state caching style -- rather than
+ *          types, selected at connect() time by the robot's MESSAGE_SET) and the
+ *          most recently received rt/lowstate message, cached by value exactly as
+ *          received -- mirroring DriverUnitreeArmSDK's own latest_state caching
+ *          style -- rather than
  *          eagerly parsed into separate fields on every callback. Every public getter
  *          parses the cached message on demand, under low_state_mutex_, via
  *          std::visit so the same parsing code compiles against both concrete message
@@ -170,8 +86,8 @@ double extract_temperature(const MotorStateT& motor)
 class DriverUnitreeLowState::Impl
 {
 public:
-    // Only one of these is ever populated, selected at connect() time by ROBOT. A
-    // variant keeps the two concrete subscriber types distinct (ChannelSubscriber<T>
+    // Only one of these is ever populated, selected at connect() time by the robot's
+    // MESSAGE_SET. A variant keeps the two concrete subscriber types distinct (ChannelSubscriber<T>
     // for two different message types T) while the rest of Impl's code stays
     // robot-agnostic via std::visit.
     std::variant<unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_>,
@@ -184,8 +100,8 @@ public:
     bool has_received_state_ = false;
     mutable std::mutex low_state_mutex_;
 
-    // G1 only: the battery, on its own topic (see kTopicBmsStateG1). It has its own mutex, so that reading it does not
-    // wait for the much faster rt/lowstate callback.
+    // Only for robots whose battery comes on its own topic (RobotModel::bms_state_topic, e.g. the G1). It has its own
+    // mutex, so that reading it does not wait for the much faster rt/lowstate callback.
     unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::BmsState_> bms_state_subscriber_;
     unitree_hg::msg::dds_::BmsState_ latest_bms_state_;
     bool has_received_bms_state_ = false;
@@ -194,12 +110,17 @@ public:
     std::atomic<bool> is_connected_{false};
     std::atomic<bool> is_initialized_{false};
 
+    // Topics and limb layout of the robot (see UnitreeRobotModel.h).
+    const unitree_drivers::RobotModel& model_;
+
     // Not used to drive any active loop (see the class-level @note in the header);
     // kept only for constructor-signature consistency with the other sub-drivers
     // DriverUnitreeG1 aggregates.
     std::shared_ptr<marinholab::sas::core::ShutdownSignaler> shutdown_signaler_;
 
-    explicit Impl(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler>& shutdown_signaler) : shutdown_signaler_{shutdown_signaler} {}
+    Impl(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler>& shutdown_signaler,
+         const DriverUnitreeLowState::ROBOT& robot_type)
+        : model_{unitree_drivers::robot_model(robot_type)}, shutdown_signaler_{shutdown_signaler} {}
 
     /**
      * @brief DDS subscription callback: copies the received message into
@@ -220,7 +141,7 @@ public:
     }
 
     /**
-     * @brief DDS subscription callback of the G1 battery: copies the received message into latest_bms_state_.
+     * @brief DDS subscription callback of the battery topic: copies the received message into latest_bms_state_.
      * @param msg Raw message pointer handed to us by the Unitree SDK, pointing to a
      *        unitree_hg::msg::dds_::BmsState_.
      */
@@ -239,18 +160,16 @@ public:
      * @tparam FieldFn Callable of signature `double(const MotorState&)` (any robot's
      *         MotorState_, deduced generically), e.g. a lambda calling .q(), .dq(),
      *         .tau_est(), or extract_temperature().
-     * @param robot Which robot's layout to use (forwarded to limb_indices()).
-     * @param limb Which limb to extract.
+     * @param limb Which limb to extract (looked up in model_).
      * @param field The accessor to apply to each of the limb's motors.
      * @return An Eigen::VectorXd sized to the limb's joint count, or empty (size 0)
      *         if no rt/lowstate message has been received yet.
+     * @throws std::invalid_argument if the robot has no such limb.
      */
     template <typename FieldFn>
-    Eigen::VectorXd extract_limb_field(const DriverUnitreeLowState::ROBOT& robot,
-                                       const DriverUnitreeLowState::LIMB& limb,
-                                       FieldFn&& field) const
+    Eigen::VectorXd extract_limb_field(const DriverUnitreeLowState::LIMB& limb, FieldFn&& field) const
     {
-        const std::vector<int>& indices = limb_indices(robot, limb);
+        const std::vector<int>& indices = model_.limb(limb);
 
         std::scoped_lock lock(low_state_mutex_);
         if (!has_received_state_) {
@@ -262,7 +181,7 @@ public:
             const auto& motors = state.motor_state();
             for (std::size_t i = 0; i < indices.size(); ++i) {
                 out(static_cast<Eigen::Index>(i)) =
-                    static_cast<double>(field(motors.at(static_cast<std::size_t>(indices[i]))));
+                    static_cast<double>(field(motors.at(static_cast<std::size_t>(indices.at(i)))));
             }
         }, latest_low_state_);
         return out;
@@ -285,7 +204,7 @@ DriverUnitreeLowState::DriverUnitreeLowState(const std::shared_ptr<marinholab::s
     if (shutdown_signaler == nullptr) {
         throw std::invalid_argument("DriverUnitreeLowState: shutdown_signaler must not be nullptr");
     }
-    impl_ = std::make_shared<Impl>(shutdown_signaler);
+    impl_ = std::make_shared<Impl>(shutdown_signaler, robot_type);
 }
 
 /**
@@ -299,13 +218,13 @@ DriverUnitreeLowState::~DriverUnitreeLowState()
 }
 
 /**
- * @brief Subscribes to the rt/lowstate-equivalent topic with the message type
- *        matching robot_type_, and, for ROBOT::G1, to the battery topic
- *        (kTopicBmsStateG1).
- * @throws std::invalid_argument if robot_type_ doesn't match any known enumerator.
- *         This branch is currently unreachable given ROBOT's two enumerators (G1,
- *         H1) are both handled below, but it guards against a future ROBOT
- *         enumerator being added without a corresponding case here.
+ * @brief Subscribes to the robot's LowState_ topic with the message type of its
+ *        message set (RobotModel::message_set), and to its battery topic if it has
+ *        one (RobotModel::bms_state_topic, e.g. the G1).
+ * @throws std::invalid_argument if the message set doesn't match any known
+ *         enumerator. This branch is currently unreachable given MESSAGE_SET's two
+ *         enumerators (HG, GO) are both handled below, but it guards against a future
+ *         MESSAGE_SET enumerator being added without a corresponding case here.
  */
 void DriverUnitreeLowState::connect()
 {
@@ -313,34 +232,26 @@ void DriverUnitreeLowState::connect()
     // must already have been called by the owning driver, same as for the aggregated
     // DriverUnitreeLocoClient and DriverUnitreeArmSDK.
     //
-    // Note the topic name itself is robot-specific, not just the message type: G1
-    // publishes on "rt/lowstate", but H1 (per this class's current ROBOT::H1 mapping
-    // to unitree_go::msg::dds_::LowState_) uses "rt/lf/lowstate" instead, per the
-    // Adorno-Lab team's recollection from internal testing -- see kTopicLowStateH1's
-    // comment above for the caveat that this wasn't verified against real H1
-    // hardware.
-    switch (robot_type_) {
-    case ROBOT::G1:
+    // Note the topic name itself is robot-specific, not just the message type (G1:
+    // "rt/lowstate", H1: "rt/lf/lowstate") -- see UnitreeRobotModel.h for the caveat
+    // on the H1 topic.
+    const unitree_drivers::RobotModel& model = impl_->model_;
+    switch (model.message_set) {
+    case unitree_drivers::MESSAGE_SET::HG:
     {
         unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_> subscriber(
-            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowState_>(kTopicLowStateG1));
+            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowState_>(model.low_state_topic));
         subscriber->InitChannel(
             std::bind(&Impl::low_state_callback<unitree_hg::msg::dds_::LowState_>, impl_.get(),
                       std::placeholders::_1),
             1);
         impl_->lowstate_subscriber_ = subscriber;
-
-        // The battery of the G1 is not in rt/lowstate (see kTopicBmsStateG1).
-        impl_->bms_state_subscriber_.reset(
-            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::BmsState_>(kTopicBmsStateG1));
-        impl_->bms_state_subscriber_->InitChannel(
-            std::bind(&Impl::bms_state_callback, impl_.get(), std::placeholders::_1), 1);
         break;
     }
-    case ROBOT::H1:
+    case unitree_drivers::MESSAGE_SET::GO:
     {
         unitree::robot::ChannelSubscriberPtr<unitree_go::msg::dds_::LowState_> subscriber(
-            new unitree::robot::ChannelSubscriber<unitree_go::msg::dds_::LowState_>(kTopicLowStateH1));
+            new unitree::robot::ChannelSubscriber<unitree_go::msg::dds_::LowState_>(model.low_state_topic));
         subscriber->InitChannel(
             std::bind(&Impl::low_state_callback<unitree_go::msg::dds_::LowState_>, impl_.get(),
                       std::placeholders::_1),
@@ -349,7 +260,15 @@ void DriverUnitreeLowState::connect()
         break;
     }
     default:
-        throw std::invalid_argument("DriverUnitreeLowState::connect: unknown RobotType");
+        throw std::invalid_argument("DriverUnitreeLowState::connect: unknown MESSAGE_SET");
+    }
+
+    // A robot whose battery is not in LowState_ publishes it on its own topic.
+    if (!model.bms_state_topic.empty()) {
+        impl_->bms_state_subscriber_.reset(
+            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::BmsState_>(model.bms_state_topic));
+        impl_->bms_state_subscriber_->InitChannel(
+            std::bind(&Impl::bms_state_callback, impl_.get(), std::placeholders::_1), 1);
     }
     impl_->is_connected_ = true;
 }
@@ -379,7 +298,7 @@ void DriverUnitreeLowState::deinitialize()
 }
 
 /**
- * @brief Unsubscribes from rt/lowstate (and the battery topic for ROBOT::G1).
+ * @brief Unsubscribes from rt/lowstate (and the battery topic, if the robot has one).
  * @details No-op if not currently connected. Calls deinitialize() first if still
  *          initialized, then releases the active subscriber (whichever alternative
  *          of the variant is populated) via std::visit, and the battery subscriber.
@@ -539,8 +458,8 @@ DriverUnitreeLowState::IMUData DriverUnitreeLowState::get_imu_data() const
 
 /**
  * @brief Returns the battery's last reported state of charge.
- * @details ROBOT::G1: from the BmsState_ of kTopicBmsStateG1, since unitree_hg::msg::dds_::LowState_ has no battery
- *          field. ROBOT::H1: from the bms_state() field of unitree_go::msg::dds_::LowState_. For the H1, std::visit
+ * @details ROBOT::G1: from the BmsState_ of RobotModel::bms_state_topic, since unitree_hg::msg::dds_::LowState_ has
+ *          no battery field. ROBOT::H1: from the bms_state() field of unitree_go::msg::dds_::LowState_. For the H1, std::visit
  *          dispatches on the active alternative of latest_low_state_ rather than switching on robot_type_ directly,
  *          so this stays correct even if the ROBOT-to-message-type mapping in connect() is ever changed (see the
  *          class-level warning on the H1 message-set ambiguity).
@@ -550,10 +469,11 @@ DriverUnitreeLowState::IMUData DriverUnitreeLowState::get_imu_data() const
  */
 double DriverUnitreeLowState::get_state_of_charge() const
 {
-    if (robot_type_ == ROBOT::G1) {
+    const std::string& bms_state_topic = impl_->model_.bms_state_topic;
+    if (!bms_state_topic.empty()) {
         std::scoped_lock lock(impl_->bms_state_mutex_);
         if (!impl_->has_received_bms_state_) {
-            throw std::runtime_error("DriverUnitreeLowState::get_state_of_charge: no " + kTopicBmsStateG1
+            throw std::runtime_error("DriverUnitreeLowState::get_state_of_charge: no " + bms_state_topic
                                      + " message received yet");
         }
         return static_cast<double>(impl_->latest_bms_state_.soc());
@@ -591,13 +511,14 @@ double DriverUnitreeLowState::get_state_of_charge() const
  * @param limb Which limb (or WAIST) to query.
  * @return The joint count for @p limb under robot_type_'s layout (e.g. 7 for G1's
  *         LEFT_ARM, 4 for H1's LEFT_ARM; 3 for G1's WAIST, 1 for H1's WAIST). This is
- *         a static property of (robot_type_, limb), looked up via limb_indices(), so
+ *         a static property of (robot_type_, limb), looked up in the robot model, so
  *         unlike the getters below it doesn't require a message to have been
  *         received yet.
+ * @throws std::invalid_argument if the robot has no such limb.
  */
 std::size_t DriverUnitreeLowState::num_joints(const LIMB& limb) const
 {
-    return limb_indices(robot_type_, limb).size();
+    return impl_->model_.limb(limb).size();
 }
 
 /**
@@ -609,7 +530,7 @@ std::size_t DriverUnitreeLowState::num_joints(const LIMB& limb) const
  */
 Eigen::VectorXd DriverUnitreeLowState::get_joint_positions(const LIMB& limb) const
 {
-    return impl_->extract_limb_field(robot_type_, limb,
+    return impl_->extract_limb_field(limb,
                                      [](const auto& motor) { return motor.q(); });
 }
 
@@ -622,7 +543,7 @@ Eigen::VectorXd DriverUnitreeLowState::get_joint_positions(const LIMB& limb) con
  */
 Eigen::VectorXd DriverUnitreeLowState::get_joint_velocities(const LIMB& limb) const
 {
-    return impl_->extract_limb_field(robot_type_, limb,
+    return impl_->extract_limb_field(limb,
                                      [](const auto& motor) { return motor.dq(); });
 }
 
@@ -635,7 +556,7 @@ Eigen::VectorXd DriverUnitreeLowState::get_joint_velocities(const LIMB& limb) co
  */
 Eigen::VectorXd DriverUnitreeLowState::get_joint_torques(const LIMB& limb) const
 {
-    return impl_->extract_limb_field(robot_type_, limb,
+    return impl_->extract_limb_field(limb,
                                      [](const auto& motor) { return motor.tau_est(); });
 }
 
@@ -650,6 +571,6 @@ Eigen::VectorXd DriverUnitreeLowState::get_joint_torques(const LIMB& limb) const
  */
 Eigen::VectorXd DriverUnitreeLowState::get_joint_temperatures(const LIMB& limb) const
 {
-    return impl_->extract_limb_field(robot_type_, limb,
+    return impl_->extract_limb_field(limb,
                                      [](const auto& motor) { return extract_temperature(motor); });
 }

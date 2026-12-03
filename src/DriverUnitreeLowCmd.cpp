@@ -26,18 +26,14 @@
 #include <unitree/idl/hg/LowCmd_.hpp>
 #include <unitree/idl/go2/LowCmd_.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
+
+#include "UnitreeRobotModel.h"
+
 #include <stdexcept>
 #include <variant>
 #include <mutex>
 #include <atomic>
 #include <cstring>
-
-// Same topic name for both message sets -- per unitreerobotics/xr_teleoperate's own
-// kTopicLowCommand_Debug ("rt/lowcmd"), used identically for G1, H1-2, and H1 -- unlike
-// rt/lowstate's read side, where DriverUnitreeLowState's H1 mapping uses a different
-// topic name than G1's. See the class-level @details for the message-type mapping this
-// mirrors from DriverUnitreeLowState.
-static const std::string kTopicLowCmd = "rt/lowcmd";
 
 namespace
 {
@@ -80,64 +76,14 @@ std::uint32_t crc32_core(const std::uint32_t* ptr, std::uint32_t len)
     return CRC32;
 }
 
-/**
- * @brief Looks up the motor_cmd() indices for one limb (or the waist) of one robot
- *        type.
- * @details Identical index tables to DriverUnitreeLowState.cpp's own (private,
- *          anonymous-namespace) limb_indices() -- duplicated rather than shared so
- *          this class has no compile-time dependency on DriverUnitreeLowState; see the
- *          header's class-level note. Built fresh per call rather than a precomputed
- *          file-scope table, for the same non-local-static reasoning given in
- *          DriverUnitreeLowState.cpp's own copy of this function.
- * @param robot Which robot's layout to use.
- * @param limb Which limb (or WAIST) to return indices for.
- * @return The motor_cmd() indices belonging to @p limb under @p robot 's layout, in
- *         physical joint order (see DriverUnitreeLowState's class-level note on limb
- *         layouts for the exact indices, joint names, and their provenance).
- * @throws std::invalid_argument if @p limb doesn't match any known enumerator. This
- *         branch is currently unreachable given LIMB's five enumerators are all
- *         handled below, but it guards against a future LIMB enumerator being added
- *         without a corresponding case here.
- */
-std::vector<int> limb_indices(const DriverUnitreeLowCmd::ROBOT& robot,
-                              const DriverUnitreeLowCmd::LIMB& limb)
-{
-    using ROBOT = DriverUnitreeLowCmd::ROBOT;
-    using LIMB = DriverUnitreeLowCmd::LIMB;
-
-    if (robot == ROBOT::G1) {
-        // G1 (unitree_hg, 35-slot motor_cmd array). Same indices as
-        // DriverUnitreeLowState.cpp's G1 table; see that file for provenance.
-        switch (limb) {
-        case LIMB::LEFT_ARM:  return {15, 16, 17, 18, 19, 20, 21}; // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow, WristRoll, WristPitch, WristYaw
-        case LIMB::RIGHT_ARM: return {22, 23, 24, 25, 26, 27, 28}; // same 7 joints, right side
-        case LIMB::LEFT_LEG:  return {0, 1, 2, 3, 4, 5};           // HipPitch, HipRoll, HipYaw, Knee, AnklePitch, AnkleRoll
-        case LIMB::RIGHT_LEG: return {6, 7, 8, 9, 10, 11};         // same 6 joints, right side
-        case LIMB::WAIST:     return {12, 13, 14};                 // WaistYaw, WaistRoll, WaistPitch
-        }
-    } else { // ROBOT::H1
-        // H1 (legacy generation, unitree_go/go2, 20-slot motor_cmd array). Same
-        // indices as DriverUnitreeLowState.cpp's H1 table; see that file for
-        // provenance and the class-level @warning on the H1 message-set ambiguity.
-        switch (limb) {
-        case LIMB::LEFT_ARM:  return {16, 17, 18, 19};  // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow
-        case LIMB::RIGHT_ARM: return {12, 13, 14, 15};  // ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow
-        case LIMB::LEFT_LEG:  return {7, 3, 4, 5, 10};  // HipYaw, HipRoll, HipPitch, Knee, Ankle
-        case LIMB::RIGHT_LEG: return {8, 0, 1, 2, 11};  // HipYaw, HipRoll, HipPitch, Knee, Ankle
-        case LIMB::WAIST:     return {6};               // WaistYaw
-        }
-    }
-    throw std::invalid_argument("DriverUnitreeLowCmd: unknown LIMB");
-}
-
 } // namespace
 
 /**
  * @brief Private implementation (pImpl) for DriverUnitreeLowCmd.
  *
  * @details Owns the active ChannelPublisher (one of two possible concrete message
- *          types, selected at connect() time by ROBOT) and the buffered command
- *          message, mirroring DriverUnitreeLowState::Impl's variant-based approach to
+ *          types, selected at connect() time by the robot's MESSAGE_SET) and the
+ *          buffered command message, mirroring DriverUnitreeLowState::Impl's variant-based approach to
  *          keep a single robot-agnostic code path over the two concrete message types
  *          via std::visit. Unlike DriverUnitreeLowState, there is no background
  *          thread and no callback: buffered_cmd_ is only ever written by
@@ -152,30 +98,33 @@ public:
 
     // The buffered command, cached by value and mutated in place by the setters below,
     // published verbatim by publish(). Only one alternative is ever populated, chosen
-    // at connect() time by ROBOT (mirrors DriverUnitreeLowState::Impl's
-    // latest_low_state_ variant).
+    // at connect() time by the robot's MESSAGE_SET (mirrors
+    // DriverUnitreeLowState::Impl's latest_low_state_ variant).
     std::variant<unitree_hg::msg::dds_::LowCmd_, unitree_go::msg::dds_::LowCmd_> buffered_cmd_;
     mutable std::mutex command_mutex_;
 
     std::atomic<bool> is_connected_{false};
     std::atomic<bool> is_initialized_{false};
 
+    // Topic and limb layout of the robot (see UnitreeRobotModel.h).
+    const unitree_drivers::RobotModel& model_;
+
     std::shared_ptr<marinholab::sas::core::ShutdownSignaler> shutdown_signaler_; ///< Checked once per publish() call; see the class-level note.
 
-    explicit Impl(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler>& shutdown_signaler)
-        : shutdown_signaler_{shutdown_signaler} {}
+    Impl(const std::shared_ptr<marinholab::sas::core::ShutdownSignaler>& shutdown_signaler, const ROBOT& robot_type)
+        : model_{unitree_drivers::robot_model(robot_type)}, shutdown_signaler_{shutdown_signaler} {}
 
     /**
-     * @brief Resets buffered_cmd_ to the message type matching @p robot, with every
-     *        motor_cmd().mode() left at 0 (disabled) and every PD/torque field at 0.
+     * @brief Resets buffered_cmd_ to the message type of model_.message_set, with
+     *        every motor_cmd().mode() left at 0 (disabled) and every PD/torque field at 0.
      * @details std::variant value-initializes each alternative's underlying struct to
      *          all-zero on construction (both LowCmd_ types are POD-layout DDS
      *          messages), so a fresh default-constructed instance already gives an
      *          all-disabled, zeroed command -- matching MotorCommand's own defaults
      *          (q = dq = tau = kp = kd = 0, enable = false).
      *
-     *          ROBOT::H1's unitree_go::msg::dds_::LowCmd_ additionally requires three
-     *          non-zero framing fields the zero-initialized default does NOT supply,
+     *          MESSAGE_SET::GO's unitree_go::msg::dds_::LowCmd_ additionally requires
+     *          three non-zero framing fields the zero-initialized default does NOT supply,
      *          without which real hardware/simulators reject (or ignore) the message
      *          entirely -- confirmed against unitreerobotics/unitree_sdk2's own
      *          example/go2/go2_stand_example.cpp InitLowCmd(), which sets exactly
@@ -189,14 +138,14 @@ public:
      *            - gpio() = 0 -- set explicitly by the reference example even though
      *              it's already the zero-initialized default; kept here to mirror
      *              that example exactly rather than relying on the implicit zero.
-     *          ROBOT::G1's unitree_hg::msg::dds_::LowCmd_ has no equivalent framing
-     *          fields (see the class-level details) -- only mode_pr/mode_machine,
+     *          MESSAGE_SET::HG's unitree_hg::msg::dds_::LowCmd_ has no equivalent
+     *          framing fields (see the class-level details) -- only mode_pr/mode_machine,
      *          which set_ankle_mode()/set_mode_machine() cover separately.
      */
-    void reset_buffer(const ROBOT& robot)
+    void reset_buffer()
     {
         std::scoped_lock lock(command_mutex_);
-        if (robot == ROBOT::G1) {
+        if (model_.message_set == unitree_drivers::MESSAGE_SET::HG) {
             buffered_cmd_ = unitree_hg::msg::dds_::LowCmd_{};
         } else {
             unitree_go::msg::dds_::LowCmd_ go_cmd{};
@@ -225,7 +174,7 @@ DriverUnitreeLowCmd::DriverUnitreeLowCmd(const std::shared_ptr<marinholab::sas::
     if (shutdown_signaler == nullptr) {
         throw std::invalid_argument("DriverUnitreeLowCmd: shutdown_signaler must not be nullptr");
     }
-    impl_ = std::make_shared<Impl>(shutdown_signaler);
+    impl_ = std::make_shared<Impl>(shutdown_signaler, robot_type);
 }
 
 /**
@@ -240,39 +189,40 @@ DriverUnitreeLowCmd::~DriverUnitreeLowCmd()
 }
 
 /**
- * @brief Sets up the rt/lowcmd publisher with the message type matching robot_type_,
- *        and resets the command buffer to all-disabled and zeroed.
- * @throws std::invalid_argument if robot_type_ doesn't match any known enumerator.
- *         This branch is currently unreachable given ROBOT's two enumerators (G1, H1)
- *         are both handled below, but it guards against a future ROBOT enumerator
- *         being added without a corresponding case here.
+ * @brief Sets up the rt/lowcmd publisher with the message type of the robot's
+ *        message set (RobotModel::message_set), and resets the command buffer to
+ *        all-disabled and zeroed.
+ * @throws std::invalid_argument if the message set doesn't match any known
+ *         enumerator. This branch is currently unreachable given MESSAGE_SET's two
+ *         enumerators (HG, GO) are both handled below, but it guards against a future
+ *         MESSAGE_SET enumerator being added without a corresponding case here.
  */
 void DriverUnitreeLowCmd::connect()
 {
     // Precondition: unitree::robot::ChannelFactory::Instance()->Init(domain_id, network_interface)
     // must already have been called by the owning driver, same as for
     // DriverUnitreeLocoClient, DriverUnitreeArmSDK, and DriverUnitreeLowState.
-    switch (robot_type_) {
-    case ROBOT::G1:
+    switch (impl_->model_.message_set) {
+    case unitree_drivers::MESSAGE_SET::HG:
     {
         unitree::robot::ChannelPublisherPtr<unitree_hg::msg::dds_::LowCmd_> publisher(
-            new unitree::robot::ChannelPublisher<unitree_hg::msg::dds_::LowCmd_>(kTopicLowCmd));
+            new unitree::robot::ChannelPublisher<unitree_hg::msg::dds_::LowCmd_>(impl_->model_.low_cmd_topic));
         publisher->InitChannel();
         impl_->lowcmd_publisher_ = publisher;
         break;
     }
-    case ROBOT::H1:
+    case unitree_drivers::MESSAGE_SET::GO:
     {
         unitree::robot::ChannelPublisherPtr<unitree_go::msg::dds_::LowCmd_> publisher(
-            new unitree::robot::ChannelPublisher<unitree_go::msg::dds_::LowCmd_>(kTopicLowCmd));
+            new unitree::robot::ChannelPublisher<unitree_go::msg::dds_::LowCmd_>(impl_->model_.low_cmd_topic));
         publisher->InitChannel();
         impl_->lowcmd_publisher_ = publisher;
         break;
     }
     default:
-        throw std::invalid_argument("DriverUnitreeLowCmd::connect: unknown RobotType");
+        throw std::invalid_argument("DriverUnitreeLowCmd::connect: unknown MESSAGE_SET");
     }
-    impl_->reset_buffer(robot_type_);
+    impl_->reset_buffer();
     impl_->is_connected_ = true;
 }
 
@@ -321,12 +271,13 @@ void DriverUnitreeLowCmd::disconnect()
 
 /**
  * @brief Returns the number of motor_cmd() slots in the underlying rt/lowcmd message.
- * @return 35 for G1, 20 for H1 (see the class-level details) -- a static property of
- *         robot_type_, available even before connect() is called.
+ * @return 35 for MESSAGE_SET::HG (e.g. G1), 20 for MESSAGE_SET::GO (e.g. H1) -- see
+ *         the class-level details. A static property of the robot's message set,
+ *         available even before connect() is called.
  */
 std::size_t DriverUnitreeLowCmd::num_joints() const
 {
-    return (robot_type_ == ROBOT::G1)
+    return (impl_->model_.message_set == unitree_drivers::MESSAGE_SET::HG)
     ? unitree_hg::msg::dds_::LowCmd_{}.motor_cmd().size()
     : unitree_go::msg::dds_::LowCmd_{}.motor_cmd().size();
 }
@@ -336,12 +287,12 @@ std::size_t DriverUnitreeLowCmd::num_joints() const
  *        robot type.
  * @param limb Which limb (or WAIST) to query.
  * @return The joint count for @p limb under robot_type_'s layout, looked up via
- *         limb_indices(). A static property of (robot_type_, limb); does not require
+ *         the robot model. A static property of (robot_type_, limb); does not require
  *         connect() to have been called yet.
  */
 std::size_t DriverUnitreeLowCmd::num_joints(const LIMB& limb) const
 {
-    return limb_indices(robot_type_, limb).size();
+    return impl_->model_.limb(limb).size();
 }
 
 /**
@@ -368,7 +319,7 @@ void DriverUnitreeLowCmd::set_joint_command(std::size_t index, const MotorComman
  */
 void DriverUnitreeLowCmd::set_limb_command(const LIMB& limb, const std::vector<MotorCommand>& commands)
 {
-    const std::vector<int> indices = limb_indices(robot_type_, limb);
+    const std::vector<int>& indices = impl_->model_.limb(limb);
     if (commands.size() != indices.size()) {
         throw std::invalid_argument(
             "DriverUnitreeLowCmd::set_limb_command: expected " + std::to_string(indices.size()) +
@@ -410,7 +361,7 @@ DriverUnitreeLowCmd::MotorCommand DriverUnitreeLowCmd::get_joint_command(std::si
  */
 void DriverUnitreeLowCmd::set_joint_positions(const LIMB& limb, const Eigen::VectorXd& positions)
 {
-    const std::vector<int> indices = limb_indices(robot_type_, limb);
+    const std::vector<int>& indices = impl_->model_.limb(limb);
     if (static_cast<std::size_t>(positions.size()) != indices.size()) {
         throw std::invalid_argument(
             "DriverUnitreeLowCmd::set_joint_positions: expected " + std::to_string(indices.size()) +
@@ -441,8 +392,8 @@ void DriverUnitreeLowCmd::set_ankle_mode(const ANKLE_MODE& mode)
         if constexpr (std::is_same_v<T, unitree_hg::msg::dds_::LowCmd_>) {
             cmd.mode_pr(mode == ANKLE_MODE::PR ? 0 : 1);
         }
-        // ROBOT::H1 (unitree_go::msg::dds_::LowCmd_): no mode_pr field -- no-op, per
-        // the class-level @details and this method's own docs.
+        // MESSAGE_SET::GO (unitree_go::msg::dds_::LowCmd_, e.g. H1): no mode_pr field --
+        // no-op, per the class-level @details and this method's own docs.
     }, impl_->buffered_cmd_);
 }
 
@@ -460,8 +411,9 @@ void DriverUnitreeLowCmd::set_mode_machine(std::uint8_t mode_machine)
         if constexpr (std::is_same_v<T, unitree_hg::msg::dds_::LowCmd_>) {
             cmd.mode_machine(mode_machine);
         }
-        // ROBOT::H1 (unitree_go::msg::dds_::LowCmd_): no mode_machine field -- no-op,
-        // per the class-level @details and @warning and this method's own docs.
+        // MESSAGE_SET::GO (unitree_go::msg::dds_::LowCmd_, e.g. H1): no mode_machine
+        // field -- no-op, per the class-level @details and @warning and this method's
+        // own docs.
     }, impl_->buffered_cmd_);
 }
 
@@ -491,11 +443,11 @@ bool DriverUnitreeLowCmd::publish()
     }
 
     std::scoped_lock lock(impl_->command_mutex_);
-    if (robot_type_ == ROBOT::G1) {
+    if (impl_->model_.message_set == unitree_drivers::MESSAGE_SET::HG) {
         auto& cmd = std::get<unitree_hg::msg::dds_::LowCmd_>(impl_->buffered_cmd_);
         cmd.crc(crc32_core(reinterpret_cast<const std::uint32_t*>(&cmd), (sizeof(cmd) >> 2) - 1));
         std::get<unitree::robot::ChannelPublisherPtr<unitree_hg::msg::dds_::LowCmd_>>(impl_->lowcmd_publisher_)->Write(cmd);
-    } else { // ROBOT::H1
+    } else { // MESSAGE_SET::GO
         auto& cmd = std::get<unitree_go::msg::dds_::LowCmd_>(impl_->buffered_cmd_);
         cmd.crc(crc32_core(reinterpret_cast<const std::uint32_t*>(&cmd), (sizeof(cmd) >> 2) - 1));
         std::get<unitree::robot::ChannelPublisherPtr<unitree_go::msg::dds_::LowCmd_>>(impl_->lowcmd_publisher_)->Write(cmd);

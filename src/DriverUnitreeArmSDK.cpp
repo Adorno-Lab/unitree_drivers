@@ -34,6 +34,9 @@
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 #include <marinholab/sas/core/sas_thread_manager.hpp>
+
+#include "UnitreeRobotModel.h"
+
 #include <iostream>
 #include <stdexcept>
 #include <algorithm>
@@ -44,16 +47,6 @@
 #include <mutex>
 #include <atomic>
 #include <variant>
-
-static const std::string kTopicArmSDK = "rt/arm_sdk";
-// G1 (unitree_hg message set) publishes its state on rt/lowstate. The H1 driver in
-// Adorno-Lab's sas_robot_driver_unitree_h1 subscribes to unitree_go::msg::dds_::LowState_
-// on rt/lf/lowstate instead (same choice as DriverUnitreeLowState::ROBOT::H1), and that
-// is what has been run against the physical H1. unitree_sdk2's own H1 arm example reads
-// hg::LowState_ from rt/lowstate; if a given H1 firmware turns out to need that, this is
-// the one place (plus H1Channels below) to change.
-static const std::string kTopicLowStateG1 = "rt/lowstate";
-static const std::string kTopicLowStateH1 = "rt/lf/lowstate";
 
 // Sanity bounds checked by set_gains(), against typos only -- not motor torque limits.
 static constexpr double kMaxKp = 500.0;
@@ -82,7 +75,9 @@ struct Layout
     std::vector<float> default_kp;           ///< Per-joint default position gain (Nm/rad), same order as joints.
     std::vector<float> default_kd;           ///< Per-joint default velocity gain (Nm*s/rad), same order as joints.
     int weight_index{};                      ///< Motor slot whose q carries the blend weight.
-    std::string state_topic;
+    unitree_drivers::MESSAGE_SET message_set{}; ///< DDS message types of rt/arm_sdk and the state topic.
+    std::string command_topic;               ///< rt/arm_sdk.
+    std::string state_topic;                 ///< LowState_ topic of the robot.
 
     std::size_t count(const LIMB& limb) const { return counts.at(static_cast<std::size_t>(limb)); }
 
@@ -94,72 +89,51 @@ struct Layout
     }
 };
 
+/**
+ * @brief Builds the layout of @p robot from its robot model (see UnitreeRobotModel.h):
+ *        the joints are the model's LEFT_ARM, RIGHT_ARM and WAIST limbs, in that order.
+ * @throws std::invalid_argument if the robot has no rt/arm_sdk.
+ */
 Layout make_layout(const ROBOT& robot)
 {
-    Layout layout;
-    switch (robot) {
-    case ROBOT::G1:
-        // unitree_hg, 35 motor slots. See example/g1/high_level/g1_arm7_sdk_dds_example.cpp.
-        layout.counts = {7, 7, 3};
-        layout.joints = {
-            15, 16, 17, 18, 19, 20, 21,   // left arm: ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow, WristRoll, WristPitch, WristYaw
-            22, 23, 24, 25, 26, 27, 28,   // right arm: same 7 joints
-            12, 13, 14                    // waist: Yaw, Roll, Pitch
-        };
-        // Gains of Unitree's G1 teleoperation (xr_teleoperate, teleop/robot_control/robot_arm.py):
-        // shoulders/elbow kp_low/kd_low, wrists kp_wrist/kd_wrist, waist kp_high/kd_high.
-        layout.default_kp = {
-            80, 80, 80, 80, 40, 40, 40,   // left arm
-            80, 80, 80, 80, 40, 40, 40,   // right arm
-            300, 300, 300                 // waist
-        };
-        layout.default_kd = {
-            3, 3, 3, 3, 1.5, 1.5, 1.5,
-            3, 3, 3, 3, 1.5, 1.5, 1.5,
-            3, 3, 3
-        };
-        layout.weight_index = 29;         // kNotUsedJoint
-        layout.state_topic = kTopicLowStateG1;
-        break;
-    case ROBOT::H1: {
-        // unitree_go, 20 motor slots. Indices match example/h1/high_level/h1_arm_sdk_dds_example.cpp
-        // and DriverUnitreeH1 (sas_robot_driver_unitree_h1).
-        layout.counts = {4, 4, 1};
-        layout.joints = {
-            16, 17, 18, 19,               // left arm: ShoulderPitch, ShoulderRoll, ShoulderYaw, Elbow
-            12, 13, 14, 15,               // right arm: same 4 joints
-            6                             // waist: Yaw
-        };
-        // Gains of example/h1/high_level/h1_arm_sdk_dds_example.cpp, for every joint.
-        layout.default_kp.assign(layout.joints.size(), 60.0f);
-        layout.default_kd.assign(layout.joints.size(), 1.5f);
-        layout.weight_index = 9;          // kNotUsedJoint
-        layout.state_topic = kTopicLowStateH1;
+    const unitree_drivers::RobotModel& model = unitree_drivers::robot_model(robot);
+    if (!model.arm_sdk) {
+        throw std::invalid_argument("DriverUnitreeArmSDK: the " + model.name + " has no rt/arm_sdk");
+    }
+    const unitree_drivers::ArmSdkModel& arm = model.arm_sdk.value();
 
-        // Position limits from DriverUnitreeH1, shrunk by the same 0.15 rad margin it applies.
-        constexpr float kMargin = 0.15f;
-        const std::vector<std::pair<float,float>> limits = {
-            {-2.87f, 2.87f}, {-0.34f, 3.11f}, {-1.30f, 4.45f}, {-1.25f, 2.61f},  // left arm
-            {-2.87f, 2.87f}, {-3.11f, 0.34f}, {-4.45f, 1.30f}, {-1.25f, 2.61f},  // right arm
-            {-2.35f, 2.35f}                                                     // waist yaw
-        };
-        for (const auto& [lo, hi] : limits) {
-            layout.lower_limits.push_back(lo + kMargin);
-            layout.upper_limits.push_back(hi - kMargin);
-        }
-        break;
+    Layout layout;
+    // Same order as LIMB, which Layout::count() and Layout::offset() rely on.
+    const std::array<unitree_drivers::LIMB,3> limbs{
+        unitree_drivers::LIMB::LEFT_ARM, unitree_drivers::LIMB::RIGHT_ARM, unitree_drivers::LIMB::WAIST};
+    for (std::size_t i = 0; i < limbs.size(); ++i) {
+        const std::vector<int>& joints = model.limb(limbs.at(i));
+        layout.counts.at(i) = joints.size();
+        layout.joints.insert(layout.joints.end(), joints.begin(), joints.end());
     }
-    default:
-        throw std::invalid_argument("DriverUnitreeArmSDK: unknown ROBOT");
+    const std::size_t n = layout.joints.size();
+    if (arm.default_kp.size() != n || arm.default_kd.size() != n ||
+        arm.lower_limits.size() != arm.upper_limits.size() ||
+        (!arm.lower_limits.empty() && arm.lower_limits.size() != n)) {
+        throw std::logic_error("DriverUnitreeArmSDK: the arm_sdk model of the " + model.name +
+                               " does not match its LEFT_ARM, RIGHT_ARM and WAIST joints");
     }
+    layout.lower_limits = arm.lower_limits;
+    layout.upper_limits = arm.upper_limits;
+    layout.default_kp = arm.default_kp;
+    layout.default_kd = arm.default_kd;
+    layout.weight_index = arm.weight_index;
+    layout.message_set = model.message_set;
+    layout.command_topic = arm.topic;
+    layout.state_topic = model.low_state_topic;
     return layout;
 }
 
 /**
- * @brief The DDS objects for one robot's message set. G1 and H1 use different IDL
- *        types (unitree_hg vs unitree_go) that share no base class, but expose the same
- *        motor_cmd()/motor_state() accessors, so Impl handles them through std::visit
- *        with generic lambdas and one instantiation per set.
+ * @brief The DDS objects for one message set (RobotModel::message_set). The two sets
+ *        use different IDL types (unitree_hg vs unitree_go) that share no base class,
+ *        but expose the same motor_cmd()/motor_state() accessors, so Impl handles them
+ *        through std::visit with generic lambdas and one instantiation per set.
  */
 template <typename CmdT, typename StateT>
 struct Channels
@@ -173,8 +147,8 @@ struct Channels
     StateT latest_state{};
 };
 
-using G1Channels = Channels<unitree_hg::msg::dds_::LowCmd_, unitree_hg::msg::dds_::LowState_>;
-using H1Channels = Channels<unitree_go::msg::dds_::LowCmd_, unitree_go::msg::dds_::LowState_>;
+using HgChannels = Channels<unitree_hg::msg::dds_::LowCmd_, unitree_hg::msg::dds_::LowState_>;
+using GoChannels = Channels<unitree_go::msg::dds_::LowCmd_, unitree_go::msg::dds_::LowState_>;
 
 } // namespace
 
@@ -222,7 +196,7 @@ public:
     std::mutex low_state_mutex_;
     bool has_state_{false};            ///< Guarded by low_state_mutex_. True once one state message arrived.
 
-    std::variant<G1Channels, H1Channels> channels_;
+    std::variant<HgChannels, GoChannels> channels_;
     bool arm_control_seeded_{false};
 
     std::shared_ptr<marinholab::sas::core::ShutdownSignaler> shutdown_signaler_; ///< Shared shutdown coordinator, polled every tick in arm_control_loop_callback().
@@ -242,8 +216,15 @@ public:
         arm_control_period_{control_period},
         shutdown_signaler_{shutdown_signaler}
     {
-        if (robot_type == ROBOT::H1) {
-            channels_.emplace<H1Channels>();
+        switch (layout_.message_set) {
+        case unitree_drivers::MESSAGE_SET::HG:
+            channels_.emplace<HgChannels>();
+            break;
+        case unitree_drivers::MESSAGE_SET::GO:
+            channels_.emplace<GoChannels>();
+            break;
+        default:
+            throw std::invalid_argument("DriverUnitreeArmSDK: unknown MESSAGE_SET");
         }
     }
 
@@ -251,7 +232,7 @@ public:
     {
         std::visit([this](auto& ch) {
             using Ch = std::decay_t<decltype(ch)>;
-            ch.publisher.reset(new unitree::robot::ChannelPublisher<typename Ch::Cmd>(kTopicArmSDK));
+            ch.publisher.reset(new unitree::robot::ChannelPublisher<typename Ch::Cmd>(layout_.command_topic));
             ch.publisher->InitChannel();
 
             ch.subscriber.reset(new unitree::robot::ChannelSubscriber<typename Ch::State>(layout_.state_topic));
@@ -403,7 +384,7 @@ public:
         }
         arm_control_period_ = period;
         arm_control_thread_ = std::make_unique<marinholab::sas::core::ThreadManager>(
-            robot_type_ == ROBOT::G1 ? "g1_arm_sdk_control" : "h1_arm_sdk_control",
+            unitree_drivers::robot_model(robot_type_).name + "_arm_sdk_control",
             period,
             std::bind(&Impl::arm_control_loop_callback, this),
             priority,

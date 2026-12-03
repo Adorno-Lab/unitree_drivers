@@ -32,6 +32,8 @@
 #include <Eigen/Dense>
 #include <marinholab/sas/core/sas_shutdown_signaler.hpp>
 
+#include <unitree_drivers/UnitreeRobot.h>
+
 /**
  * @brief Publishes to the Unitree SDK's low-level command topic (rt/lowcmd), letting a
  *        caller drive every joint's PD target (q, dq, kp, kd) and feedforward torque
@@ -128,13 +130,9 @@
  *
  * @note Limb layouts (set_limb_command(LIMB, ...) / num_joints(LIMB)): the
  *       motor_cmd() indices belonging to each LIMB, and how many joints each maps to,
- *       are identical to -- and must be kept in sync with -- DriverUnitreeLowState's
- *       own class-level note on limb layouts; see that class for the exact indices,
- *       joint names, and their provenance. The index table is duplicated in this
- *       class's .cpp (rather than shared) purely so this class remains a standalone
- *       translation unit with no compile-time dependency on DriverUnitreeLowState;
- *       DriverUnitreeLowState.cpp's copy is the source of truth if the two ever need
- *       reconciling.
+ *       are identical to DriverUnitreeLowState's (see that class's note on limb
+ *       layouts for the exact indices, joint names, and their provenance). Both
+ *       classes read them from the same table, in the library's private robot model.
  */
 class DriverUnitreeLowCmd
 {
@@ -142,22 +140,22 @@ public:
     /**
      * @brief Identifies which concrete rt/lowcmd message type this instance
      *        publishes.
-     * @note Mirrors DriverUnitreeLowState::ROBOT exactly. Other robots can be added
-     *       in future versions.
+     * @note The same type as unitree_drivers::ROBOT (see UnitreeRobot.h) and
+     *       DriverUnitreeLowState::ROBOT.
      */
-    enum class ROBOT{G1,H1}; // Other robots can be added in future versions
+    using ROBOT = unitree_drivers::ROBOT;
 
     /**
      * @brief Identifies one limb's (or the waist's) group of joints within the
      *        underlying rt/lowcmd motor_cmd() array.
-     * @note Mirrors DriverUnitreeLowState::LIMB exactly; see the class-level note on
-     *       limb layouts for the exact indices and their provenance. WAIST refers to
-     *       the waist joint(s) (there is no separate "head" or other body segment
-     *       addressed by this enum).
+     * @note The same type as unitree_drivers::LIMB and DriverUnitreeLowState::LIMB;
+     *       see the class-level note on limb layouts for the exact indices and their
+     *       provenance. WAIST refers to the waist joint(s). A limb this instance's
+     *       robot does not have (e.g. HEAD, or a quadruped leg on G1/H1) throws
+     *       std::invalid_argument.
      * @note TORSO is the former name of WAIST, kept as a deprecated alias.
      */
-    enum class LIMB{LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG, WAIST,
-                    TORSO [[deprecated("Use LIMB::WAIST.")]] = WAIST};
+    using LIMB = unitree_drivers::LIMB;
 
     /**
      * @brief Ankle control coordinate mode, i.e. unitree_hg::msg::dds_::LowCmd_'s

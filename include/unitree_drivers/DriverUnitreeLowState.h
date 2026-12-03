@@ -33,6 +33,8 @@
 
 #include <marinholab/sas/core/sas_shutdown_signaler.hpp>
 
+#include <unitree_drivers/UnitreeRobot.h>
+
 /**
  * @brief Subscribes to the Unitree SDK's low-level state topic (rt/lowstate) and
  *        exposes every joint's measured state, the onboard IMU reading, and (where
@@ -80,7 +82,7 @@
  * @warning The topic name for ROBOT::H1 is a second, independent source of
  *          uncertainty on top of the message-type ambiguity above: this class
  *          subscribes on "rt/lf/lowstate" for H1 rather than "rt/lowstate" (see
- *          kTopicLowStateH1 in the .cpp), based on the Adorno-Lab team's
+ *          the H1 entry of src/UnitreeRobotModel.h), based on the Adorno-Lab team's
  *          recollection from internal testing that was not done against real H1
  *          hardware. Treat it as the best available lead, not a confirmed topic
  *          name, and verify it alongside the message-type question above.
@@ -202,9 +204,10 @@ public:
     /**
      * @brief Identifies which concrete rt/lowstate message type this instance
      *        subscribes to.
-     * @note Other robots can be added in future versions.
+     * @note The same type as unitree_drivers::ROBOT (see UnitreeRobot.h), shared by
+     *       every driver.
      */
-    enum class ROBOT{G1,H1}; // Other robots can be added in future versions
+    using ROBOT = unitree_drivers::ROBOT;
 
     /**
      * @brief Identifies one limb's (or the waist's) group of joints within the
@@ -214,12 +217,14 @@ public:
      *       is robot-specific and is looked up internally from robot_type_; see the
      *       class-level note on limb layouts for the exact indices and their
      *       provenance. WAIST refers to the waist joint(s) (WaistYaw, WaistRoll,
-     *       WaistPitch), named as in unitree_sdk2 and in DriverUnitreeArmSDK::LIMB
-     *       (there is no separate "head" or other body segment addressed by this enum).
+     *       WaistPitch), named as in unitree_sdk2 and in DriverUnitreeArmSDK::LIMB.
+     *       The enum also has limbs of robots not supported yet (HEAD, the quadruped
+     *       legs and wheels); a limb this instance's robot does not have throws
+     *       std::invalid_argument.
      * @note TORSO is the former name of WAIST, kept as a deprecated alias.
+     * @note The same type as unitree_drivers::LIMB (see UnitreeRobot.h).
      */
-    enum class LIMB{LEFT_ARM, RIGHT_ARM, LEFT_LEG, RIGHT_LEG, WAIST,
-                    TORSO [[deprecated("Use LIMB::WAIST.")]] = WAIST};
+    using LIMB = unitree_drivers::LIMB;
 
     /**
      * @brief One IMU reading, as published in LowState_::imu_state().

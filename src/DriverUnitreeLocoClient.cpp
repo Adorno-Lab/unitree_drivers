@@ -111,6 +111,22 @@ public:
     }
 
     /**
+     * @brief Returns the client owned by @p client.
+     * @details loco_client_ holds an empty pointer until connect() calls
+     *          create_client(), so every use of the client goes through here.
+     * @tparam ClientPtr std::unique_ptr to either concrete LocoClient.
+     * @throws std::runtime_error if connect() has not been called yet.
+     */
+    template <typename ClientPtr>
+    static auto& connected_client(const ClientPtr& client)
+    {
+        if (!client) {
+            throw std::runtime_error("DriverUnitreeLocoClient: not connected; call connect() first");
+        }
+        return *client;
+    }
+
+    /**
      * @brief Invokes @p fn on whichever concrete LocoClient is currently active.
      *
      * @details Wraps std::visit over loco_client_ so call sites read like a normal
@@ -131,11 +147,12 @@ public:
      *         unitree::robot::h1::LocoClient.
      * @param fn The operation to run against the active client.
      * @return Whatever @p fn returns.
+     * @throws std::runtime_error if connect() has not been called yet.
      */
     template <typename Fn>
     auto with_client(Fn&& fn)
     {
-        return std::visit([&](auto& client) { return fn(*client); }, loco_client_);
+        return std::visit([&](auto& client) { return fn(connected_client(client)); }, loco_client_);
     }
 
     /**
@@ -481,14 +498,15 @@ void DriverUnitreeLocoClient::set_stand_height(const double& stand_height)
  * @throws std::runtime_error if the currently wrapped robot type is H1, whose
  *         LocoClient does not expose this call in the reviewed SDK version -- if a
  *         future firmware/SDK release adds it, update this class accordingly rather
- *         than assuming it is universally available.
+ *         than assuming it is universally available, or if connect() has not been
+ *         called yet.
  */
 void DriverUnitreeLocoClient::set_speed_mode(const int& mode)
 {
     switch (robot_type_) {
     case ROBOT::G1:
-        std::get<std::unique_ptr<unitree::robot::g1::LocoClient>>(
-            impl_->loco_client_)->SetSpeedMode(mode);
+        Impl::connected_client(std::get<std::unique_ptr<unitree::robot::g1::LocoClient>>(
+            impl_->loco_client_)).SetSpeedMode(mode);
         break;
     case ROBOT::H1:
         throw std::runtime_error("set_speed_mode is not supported on H1");

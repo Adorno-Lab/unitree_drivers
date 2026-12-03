@@ -34,6 +34,8 @@
 
 #include  <marinholab/sas/core/sas_shutdown_signaler.hpp>
 
+#include <unitree_drivers/UnitreeRobot.h>
+
 /**
  * @brief Controls the arms and waist of a Unitree G1 or H1 over the rt/arm_sdk DDS topic,
  *        blending with the robot's autonomous locomotion controller via a ramped weight
@@ -127,7 +129,8 @@ class DriverUnitreeArmSDK
 {
 public:
     /// Identifies which robot's message set, topics and joint layout this instance uses.
-    enum class ROBOT{G1,H1};
+    /// The same type as unitree_drivers::ROBOT (see UnitreeRobot.h).
+    using ROBOT = unitree_drivers::ROBOT;
 
     /// The joint groups this class controls.
     enum class LIMB{LEFT_ARM, RIGHT_ARM, WAIST};
