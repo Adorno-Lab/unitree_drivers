@@ -135,6 +135,30 @@ public:
     }
 };
 
+/// Publishes a message on a topic as fast as possible, from its own thread, until destroyed.
+template <typename Msg>
+class Streamer
+{
+    Talker<Msg> talker_;
+    std::atomic_bool stop_{false};
+    std::thread thread_;
+
+public:
+    explicit Streamer(const std::string& topic, const Msg& msg = Msg{})
+        : talker_{topic}, thread_{[this, msg] {
+              while (!stop_) {
+                  talker_.write(msg);
+              }
+          }}
+    {}
+
+    ~Streamer()
+    {
+        stop_ = true;
+        thread_.join();
+    }
+};
+
 /// The CRC32 of the low-level commands: every 32-bit word of the message except the last one (the crc field).
 template <typename Msg>
 std::uint32_t expected_crc(const Msg& msg)

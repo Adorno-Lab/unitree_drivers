@@ -27,9 +27,9 @@
 #include <unitree/idl/hg/LowState_.hpp>
 #include <unitree/idl/hg/BmsState_.hpp>
 #include <unitree/idl/go2/LowState_.hpp>
-#include <unitree/robot/channel/channel_subscriber.hpp>
 
 #include "UnitreeRobotModel.h"
+#include "UnitreeSubscriber.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,7 +72,7 @@ double extract_temperature(const MotorStateT& motor)
 /**
  * @brief Private implementation (pImpl) for DriverUnitreeLowState.
  *
- * @details Owns the active ChannelSubscriber (one of two possible concrete message
+ * @details Owns the active Subscriber (one of two possible concrete message
  *          types, selected at connect() time by the robot's MESSAGE_SET) and the
  *          most recently received rt/lowstate message, cached by value exactly as
  *          received -- mirroring DriverUnitreeArmSDK's own latest_state caching
@@ -86,13 +86,6 @@ double extract_temperature(const MotorStateT& motor)
 class DriverUnitreeLowState::Impl
 {
 public:
-    // Only one of these is ever populated, selected at connect() time by the robot's
-    // MESSAGE_SET. A variant keeps the two concrete subscriber types distinct (ChannelSubscriber<T>
-    // for two different message types T) while the rest of Impl's code stays
-    // robot-agnostic via std::visit.
-    std::variant<unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_>,
-                 unitree::robot::ChannelSubscriberPtr<unitree_go::msg::dds_::LowState_>> lowstate_subscriber_;
-
     // The most recently received rt/lowstate message, cached by value exactly as
     // received (same style as DriverUnitreeArmSDK's Channels::latest_state), parsed
     // on demand by the public getters rather than eagerly on every callback.
@@ -100,12 +93,20 @@ public:
     bool has_received_state_ = false;
     mutable std::mutex low_state_mutex_;
 
+    // Only one of these is ever populated, selected at connect() time by the robot's
+    // MESSAGE_SET. A variant keeps the two concrete subscriber types distinct
+    // (Subscriber<T> for two different message types T) while the rest of Impl's code
+    // stays robot-agnostic via std::visit. Declared after the members its callback uses,
+    // so that they outlive it (see UnitreeSubscriber.h).
+    std::variant<unitree_drivers::SubscriberPtr<unitree_hg::msg::dds_::LowState_>,
+                 unitree_drivers::SubscriberPtr<unitree_go::msg::dds_::LowState_>> lowstate_subscriber_;
+
     // Only for robots whose battery comes on its own topic (RobotModel::bms_state_topic, e.g. the G1). It has its own
     // mutex, so that reading it does not wait for the much faster rt/lowstate callback.
-    unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::BmsState_> bms_state_subscriber_;
     unitree_hg::msg::dds_::BmsState_ latest_bms_state_;
     bool has_received_bms_state_ = false;
     mutable std::mutex bms_state_mutex_;
+    unitree_drivers::SubscriberPtr<unitree_hg::msg::dds_::BmsState_> bms_state_subscriber_;
 
     std::atomic<bool> is_connected_{false};
     std::atomic<bool> is_initialized_{false};
@@ -127,8 +128,8 @@ public:
      *        latest_low_state_ by value.
      * @tparam LowStateT Concrete message type for the active ROBOT (either
      *         unitree_hg::msg::dds_::LowState_ or unitree_go::msg::dds_::LowState_),
-     *         fixed at connect() time via which specialization is bound to
-     *         ChannelSubscriber::InitChannel().
+     *         fixed at connect() time via which specialization is given to the
+     *         Subscriber.
      * @param msg Raw message pointer handed to us by the Unitree SDK, actually
      *        pointing to a LowStateT.
      */
@@ -239,24 +240,20 @@ void DriverUnitreeLowState::connect()
     switch (model.message_set) {
     case unitree_drivers::MESSAGE_SET::HG:
     {
-        unitree::robot::ChannelSubscriberPtr<unitree_hg::msg::dds_::LowState_> subscriber(
-            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::LowState_>(model.low_state_topic));
-        subscriber->InitChannel(
+        impl_->lowstate_subscriber_ = std::make_unique<unitree_drivers::Subscriber<unitree_hg::msg::dds_::LowState_>>(
+            model.low_state_topic,
             std::bind(&Impl::low_state_callback<unitree_hg::msg::dds_::LowState_>, impl_.get(),
                       std::placeholders::_1),
             1);
-        impl_->lowstate_subscriber_ = subscriber;
         break;
     }
     case unitree_drivers::MESSAGE_SET::GO:
     {
-        unitree::robot::ChannelSubscriberPtr<unitree_go::msg::dds_::LowState_> subscriber(
-            new unitree::robot::ChannelSubscriber<unitree_go::msg::dds_::LowState_>(model.low_state_topic));
-        subscriber->InitChannel(
+        impl_->lowstate_subscriber_ = std::make_unique<unitree_drivers::Subscriber<unitree_go::msg::dds_::LowState_>>(
+            model.low_state_topic,
             std::bind(&Impl::low_state_callback<unitree_go::msg::dds_::LowState_>, impl_.get(),
                       std::placeholders::_1),
             1);
-        impl_->lowstate_subscriber_ = subscriber;
         break;
     }
     default:
@@ -265,10 +262,8 @@ void DriverUnitreeLowState::connect()
 
     // A robot whose battery is not in LowState_ publishes it on its own topic.
     if (!model.bms_state_topic.empty()) {
-        impl_->bms_state_subscriber_.reset(
-            new unitree::robot::ChannelSubscriber<unitree_hg::msg::dds_::BmsState_>(model.bms_state_topic));
-        impl_->bms_state_subscriber_->InitChannel(
-            std::bind(&Impl::bms_state_callback, impl_.get(), std::placeholders::_1), 1);
+        impl_->bms_state_subscriber_ = std::make_unique<unitree_drivers::Subscriber<unitree_hg::msg::dds_::BmsState_>>(
+            model.bms_state_topic, std::bind(&Impl::bms_state_callback, impl_.get(), std::placeholders::_1), 1);
     }
     impl_->is_connected_ = true;
 }

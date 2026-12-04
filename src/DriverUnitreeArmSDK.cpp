@@ -32,10 +32,10 @@
 #include <unitree/idl/go2/LowCmd_.hpp>
 #include <unitree/idl/go2/LowState_.hpp>
 #include <unitree/robot/channel/channel_publisher.hpp>
-#include <unitree/robot/channel/channel_subscriber.hpp>
 #include <marinholab/sas/core/sas_thread_manager.hpp>
 
 #include "UnitreeRobotModel.h"
+#include "UnitreeSubscriber.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -142,9 +142,10 @@ struct Channels
     using State = StateT;
 
     unitree::robot::ChannelPublisherPtr<CmdT> publisher;
-    unitree::robot::ChannelSubscriberPtr<StateT> subscriber;
     CmdT cmd_msg{};
     StateT latest_state{};
+    // Declared last, so that latest_state outlives its callback (see UnitreeSubscriber.h).
+    unitree_drivers::SubscriberPtr<StateT> subscriber;
 };
 
 using HgChannels = Channels<unitree_hg::msg::dds_::LowCmd_, unitree_hg::msg::dds_::LowState_>;
@@ -235,12 +236,12 @@ public:
             ch.publisher.reset(new unitree::robot::ChannelPublisher<typename Ch::Cmd>(layout_.command_topic));
             ch.publisher->InitChannel();
 
-            ch.subscriber.reset(new unitree::robot::ChannelSubscriber<typename Ch::State>(layout_.state_topic));
-            ch.subscriber->InitChannel([this, &ch](const void* msg) {
-                std::scoped_lock lock(low_state_mutex_);
-                ch.latest_state = *static_cast<const typename Ch::State*>(msg);
-                has_state_ = true;
-            }, 1);
+            ch.subscriber = std::make_unique<unitree_drivers::Subscriber<typename Ch::State>>(
+                layout_.state_topic, [this, &ch](const void* msg) {
+                    std::scoped_lock lock(low_state_mutex_);
+                    ch.latest_state = *static_cast<const typename Ch::State*>(msg);
+                    has_state_ = true;
+                }, 1);
         }, channels_);
     }
 

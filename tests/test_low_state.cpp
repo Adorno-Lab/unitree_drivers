@@ -35,6 +35,7 @@
 #include "test_utils.hpp"
 
 using unitree_drivers_test::Signaler;
+using unitree_drivers_test::Streamer;
 using unitree_drivers_test::Talker;
 using unitree_drivers_test::wait_until;
 using ROBOT = DriverUnitreeLowState::ROBOT;
@@ -253,4 +254,19 @@ TEST_F(LowStateWithDds, H1StateOfChargeFromLowState)
     ASSERT_TRUE(wait_until([&] { return driver.num_joints() > 0; }, [&] { talker.write(h1_message()); }));
     EXPECT_DOUBLE_EQ(driver.get_state_of_charge(), 87.0);
     EXPECT_FLOAT_EQ(static_cast<float>(driver.get_imu_data().rpy.at(1)), 0.05f);
+}
+
+// Destroying the driver while its topics stream must not abort: CycloneDDS asserts, and its callback
+// throws, if a reader is destroyed while a callback is in progress.
+TEST_F(LowStateWithDds, DestroyWhileStateStreams)
+{
+    Streamer<G1State> state_streamer("rt/lowstate");
+    Streamer<unitree_hg::msg::dds_::BmsState_> bms_streamer("rt/lf/bmsstate");
+    Signaler signaler;
+    for (int i = 0; i < 200; ++i) {
+        DriverUnitreeLowState driver(signaler.ptr, ROBOT::G1);
+        driver.connect();
+        driver.initialize();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
 }

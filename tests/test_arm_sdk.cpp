@@ -37,6 +37,7 @@
 
 using unitree_drivers_test::Listener;
 using unitree_drivers_test::Signaler;
+using unitree_drivers_test::Streamer;
 using unitree_drivers_test::Talker;
 using unitree_drivers_test::wait_until;
 using ROBOT = DriverUnitreeArmSDK::ROBOT;
@@ -273,4 +274,18 @@ TEST_F(ArmSdkWithDds, G1TargetsAreNotLimited)
     driver.enable_arm_control();
     EXPECT_TRUE(wait_until([&] { return near(driver.get_desired_positions(LIMB::LEFT_ARM), target, 1e-5); },
                            [&] { talker.write(state); }));
+}
+
+// Destroying the driver while its state topic streams must not abort: CycloneDDS asserts, and its
+// callback throws, if a reader is destroyed while a callback is in progress.
+TEST_F(ArmSdkWithDds, DestroyWhileStateStreams)
+{
+    Streamer<unitree_hg::msg::dds_::LowState_> streamer("rt/lowstate");
+    Signaler signaler;
+    for (int i = 0; i < 30; ++i) {
+        DriverUnitreeArmSDK driver(signaler.ptr, ROBOT::G1);
+        driver.connect();
+        driver.initialize();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 }
