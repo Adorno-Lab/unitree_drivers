@@ -60,3 +60,19 @@ TEST(LocoClient, UseWithoutConnectionThrows)
     EXPECT_THROW(driver.set_fsm_id(0), std::runtime_error);
     EXPECT_THROW(driver.set_speed_mode(1), std::runtime_error);
 }
+
+TEST(LocoClient, G1HasNoOdometry)
+{
+    Signaler signaler;
+    DriverUnitreeLocoClient driver(signaler.ptr, ROBOT::G1);
+    EXPECT_THROW(driver.enable_odometry(), std::runtime_error);
+    EXPECT_THROW(driver.disable_odometry(), std::runtime_error);
+}
+
+TEST(LocoClient, H1OdometryWithoutConnectionThrows)
+{
+    Signaler signaler;
+    DriverUnitreeLocoClient driver(signaler.ptr, ROBOT::H1);
+    EXPECT_THROW(driver.enable_odometry(), std::runtime_error);
+    EXPECT_THROW(driver.disable_odometry(), std::runtime_error);
+}

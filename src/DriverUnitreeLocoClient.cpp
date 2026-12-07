@@ -533,13 +533,18 @@ void DriverUnitreeLocoClient::set_target_high_level_velocities(const std::array<
  *        estimates are given with respect to the robot's pose when this function is
  *        called. The odometry service is not enabled by default, this function must
  *        be called to start it.
+ * @throws std::runtime_error if the robot is a G1, whose LocoClient has no odometry
+ *         service, or if connect() has not been called yet.
  */
-void DriverUnitreeLocoClient::enable_odometry() const
+void DriverUnitreeLocoClient::enable_odometry()
 {
     switch (robot_type_) {
     case ROBOT::G1:
         throw std::runtime_error("enable_odometry is not supported on G1");
     case ROBOT::H1:
+        if (!impl_->is_connected_) {
+            throw std::runtime_error("DriverUnitreeLocoClient::enable_odometry: not connected; call connect() first");
+        }
         std::get<std::unique_ptr<unitree::robot::h1::LocoClient>>(
             impl_->loco_client_)->EnableOdom();
         break;
@@ -550,13 +555,18 @@ void DriverUnitreeLocoClient::enable_odometry() const
 
 /**
  * @brief Disables the odometry service.
+ * @throws std::runtime_error if the robot is a G1, whose LocoClient has no odometry
+ *         service, or if connect() has not been called yet.
  */
-void DriverUnitreeLocoClient::disable_odometry() const
+void DriverUnitreeLocoClient::disable_odometry()
 {
     switch (robot_type_) {
     case ROBOT::G1:
         throw std::runtime_error("disable_odometry is not supported on G1");
     case ROBOT::H1:
+        if (!impl_->is_connected_) {
+            throw std::runtime_error("DriverUnitreeLocoClient::disable_odometry: not connected; call connect() first");
+        }
         std::get<std::unique_ptr<unitree::robot::h1::LocoClient>>(
             impl_->loco_client_)->DisableOdom();
         break;

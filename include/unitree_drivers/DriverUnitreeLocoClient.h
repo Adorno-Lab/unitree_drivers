@@ -61,9 +61,9 @@
  *       arm-sdk controller) aggregated by the same owning driver.
  *
  * @note The SDK client is created by connect(). Every getter and setter (get_fsm_id(),
- *       set_fsm_id(), set_speed_mode(), ...) throws std::runtime_error if called before
- *       connect(). set_target_high_level_velocities() only stores the target, so it can
- *       be called at any time.
+ *       set_fsm_id(), set_speed_mode(), enable_odometry(), ...) throws std::runtime_error
+ *       if called before connect(). set_target_high_level_velocities() only stores the
+ *       target, so it can be called at any time.
  *
  * @note Signal-driven shutdown: the caller passes a shared sas::ShutdownSignaler
  *       (typically the same one a SIGINT handler calls shutdown() on) at construction
@@ -125,6 +125,6 @@ public:
     void set_stand_height(const double& stand_height);
     void set_speed_mode(const int& mode);
     void set_target_high_level_velocities(const std::array<double,3>& target_high_level_velocities);
-    void enable_odometry() const;
-    void disable_odometry() const;
+    void enable_odometry();
+    void disable_odometry();
 };
